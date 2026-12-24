@@ -1,6 +1,8 @@
 > **AI-Generated Disclaimer**
 >
-> To be filled out by user.
+> This project was AI-generated using Mistral Vibe with the Mistral 5 Flash model.
+> Expect a poorly-explored design space and little to no maintenance in this project.
+> It's released solely for public benefit, under a permissive license.
 
 # Godot 4 SceneMultiplayer + ENet Wireshark Dissector
 
