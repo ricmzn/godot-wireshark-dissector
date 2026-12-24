@@ -14,7 +14,7 @@ commands including RPC calls, object spawning, state synchronization, and
 Godot Variant data.
 
 The protocol implementation was reverse-engineered from the Godot 4.8 source
-code and verified with a mock test suite of 42 hand-crafted packets.
+code and verified with a mock test suite of 57 hand-crafted packets.
 
 ## Scope
 
@@ -43,7 +43,20 @@ code and verified with a mock test suite of 42 hand-crafted packets.
 ### What It Parses
 
 **ENet Protocol Layer**
-- Protocol Header: Peer ID, Sent Time, Session ID, Compression flag
+- Protocol Header: Peer Slot (12 bits — the receiver-assigned ENet slot
+  index, not user-visible in the engine), Session ID (2 bits), Compression
+  flag (bit 14), Sent-Time-present flag (bit 15) — all packed in the first
+  big-endian uint16. The sentTime uint16 follows only when the
+  sent-time-present flag is set, so the header is 2 bytes without it and
+  4 bytes with it (verified against Godot 4.8 `thirdparty/enet/protocol.c`)
+- Peer ID cache: the Godot multiplayer peer ID (`get_unique_id()`) is
+  recovered passively from the CONNECT/VERIFY_CONNECT handshake (CONNECT
+  `data` field carries the client peer ID; the server is always peer ID 1)
+  and shown as "Peer ID" in the tree and info column. Captures that miss
+  the handshake show no peer ID — only the "Peer Slot" in the tree.
+- Info column: src→dst Godot peer IDs when known from the handshake
+  (`Peer:<src>→<dst>`, `?` for an unknown side), ENet command count, and
+  for SYNC packets the number of synced properties (`Props:N`)
 - Command Headers: Command type, Channel ID, Reliable Sequence Number
 - All ENet command types: ACKNOWLEDGE, CONNECT, VERIFY_CONNECT, DISCONNECT,
   PING, SEND_RELIABLE, SEND_UNRELIABLE, SEND_FRAGMENT, SEND_UNSEQUENCED,
@@ -139,7 +152,10 @@ godot_variant.type == 2   # INT
 godot_variant.type == 4   # STRING
 godot_variant.type == 9   # VECTOR3
 
-# Filter by peer ID
+# Filter by ENet peer slot (receiver-assigned index)
+godot_enet.peer_slot == 1
+
+# Filter by Godot multiplayer peer ID (server is always 1)
 godot_enet.peer_id == 1
 
 # Find RPCs targeting a specific node
@@ -158,7 +174,7 @@ Wireshark. Requires Python 3 with `lupa` (`pip install lupa`):
 python3 run_tests.py
 ```
 
-Expected output: `RESULTS: 42 passed, 0 failed`
+Expected output: `RESULTS: 57 passed, 0 failed`
 
 ## Files
 
@@ -166,7 +182,7 @@ Expected output: `RESULTS: 42 passed, 0 failed`
 |------|-------------|
 | `godot_enet_dissector.lua` | Main dissector: ENet + SceneMultiplayer parsing |
 | `godot_variant.lua` | Godot Variant decoding module |
-| `run_tests.py` | Mock test runner (42 tests) |
+| `run_tests.py` | Mock test runner (57 tests) |
 | `test_mock_wireshark.lua` | Mock Wireshark Lua API for testing |
 
 ## Protocol Reference
@@ -183,7 +199,9 @@ Built by reverse-engineering the Godot 4.8 source code (branch `4.8`):
 ## Limitations
 
 - **Compressed ENet packets** cannot be dissected (payload is compressed);
-  they are detected and flagged but not decoded
+  they are flagged as compressed but not decoded. The auto-detection
+  heuristic skips compressed packets (their payload cannot be validated) —
+  configure the port in Preferences or use Decode As… to have them flagged
 - **Fragmented packets** show fragment headers but payloads are not
   reassembled across fragments
 - **Full OBJECT variants** are size-determined (so subsequent variants parse

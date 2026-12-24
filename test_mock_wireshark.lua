@@ -8,6 +8,12 @@ __output = {
     protocol = "",
 }
 
+-- Wireshark Lua Int64/UInt64 classes. The mock does not validate field value
+-- types (real-engine testing covers that), so these are identity functions.
+-- Current Wireshark requires them as values for 64-bit ProtoFields.
+function Int64(v) return v end
+function UInt64(v) return v end
+
 -- Byte array -> TvbRange mock
 local TvbRange = {}
 TvbRange.__index = TvbRange
@@ -337,8 +343,8 @@ function DissectorTable.get(name)
 end
 
 -- pinfo mock
-function create_pinfo()
-    return {
+function create_pinfo(src, dst, src_port, dst_port)
+    local p = {
         cols = {
             protocol = "",
             info = "",
@@ -352,6 +358,14 @@ function create_pinfo()
             __output.info = val
         end,
     }
+    -- Optional flow info (real Wireshark exposes pinfo.src/dst as Address
+    -- objects and pinfo.src_port/dest_port as numbers; the dissector only
+    -- uses tostring() on them, so plain strings work here).
+    if src ~= nil then p.src = src end
+    if dst ~= nil then p.dst = dst end
+    if src_port ~= nil then p.src_port = src_port end
+    if dst_port ~= nil then p.dst_port = dst_port end
+    return p
 end
 
 -- Override dofile to handle relative paths in the test environment

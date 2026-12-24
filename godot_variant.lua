@@ -304,7 +304,7 @@ end
 
 -- Decode a compressed Variant (MultiplayerAPI::decode_and_decompress_variant)
 -- Returns: new offset
-function variant_module.decode(buf, offset, parent_tree, proto, depth)
+function variant_module.decode(buf, offset, parent_tree, proto, depth, full)
     depth = depth or 0
     local f = variant_module.fields
 
@@ -325,16 +325,19 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
     vtree:add(f.type, buf(offset, 1), vtype)
     offset = offset + 1
 
-    -- BOOL: value is in bit 7 of meta byte
-    if vtype == 1 then
+    -- BOOL: value is in bit 7 of meta byte (top-level compressed format only;
+    -- nested variants inside DICTIONARY/ARRAY use the full marshalling format
+    -- and fall through to the full-header path below — see marshalls.cpp
+    -- decode_variant, which recurses with full-format decoding).
+    if not full and vtype == 1 then
         local val = (meta >= 128)
         vtree:add(f.bool, buf(start_offset, 1), val)
         vtree:append_text(" = " .. tostring(val))
         return offset
     end
 
-    -- INT: encoding mode determines size
-    if vtype == 2 then
+    -- INT: encoding mode determines size (top-level compressed format only)
+    if not full and vtype == 2 then
         local val = 0
         local size = 0
         if emode == variant_module.ENCODE_8 then
@@ -353,8 +356,13 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
             val = read_le64(buf, offset)
             size = 8
         end
-        vtree:add(f.encode_mode, buf(start_offset, 1), emode / 64)
-        vtree:add(f.int, buf(offset, size), val)
+        -- math.floor: on Lua 5.3+ `/` is float division and a float value can
+        -- be rejected for integer ProtoFields; math.floor works on all versions.
+        vtree:add(f.encode_mode, buf(start_offset, 1), math.floor(emode / 64))
+        -- 64-bit ProtoFields require an Int64/UInt64 object as the value in
+        -- current Wireshark Lua (a plain number raises "calling 'add' on bad
+        -- self (userdata expected, got number)").
+        vtree:add(f.int, buf(offset, size), Int64(val))
         vtree:append_text(" = " .. tostring(val))
         return offset + size
     end
@@ -376,6 +384,43 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
     if vtype == 0 then
         -- NIL: no data
         vtree:append_text(" = nil")
+
+    elseif vtype == 1 then
+        -- BOOL in full marshalling format (nested inside DICTIONARY/ARRAY):
+        -- 4-byte header already consumed; value is a LE uint32 (marshalls.cpp
+        -- encode_variant BOOL case: encode_uint32(bool)).
+        if offset + 4 > buf:len() then
+            vtree:add(f.unknown, buf(offset, buf:len() - offset), "Truncated BOOL")
+            return buf:len()
+        end
+        local val = read_le32(buf, offset) ~= 0
+        vtree:add(f.bool, buf(offset, 4), val)
+        vtree:append_text(" = " .. tostring(val))
+        offset = offset + 4
+
+    elseif vtype == 2 then
+        -- INT in full marshalling format (nested inside DICTIONARY/ARRAY):
+        -- LE int32, or LE int64 when HEADER_DATA_FLAG_64 is set.
+        local val, size
+        if is_64 then
+            if offset + 8 > buf:len() then
+                vtree:add(f.unknown, buf(offset, buf:len() - offset), "Truncated INT64")
+                return buf:len()
+            end
+            val = read_le64(buf, offset)
+            size = 8
+        else
+            if offset + 4 > buf:len() then
+                vtree:add(f.unknown, buf(offset, buf:len() - offset), "Truncated INT")
+                return buf:len()
+            end
+            val = read_le32(buf, offset)
+            if val >= 2147483648 then val = val - 4294967296 end  -- signed int32
+            size = 4
+        end
+        vtree:add(f.int, buf(offset, size), Int64(val))
+        vtree:append_text(" = " .. tostring(val))
+        offset = offset + size
 
     elseif vtype == 3 then
         -- FLOAT
@@ -737,7 +782,7 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
     elseif vtype == 23 then
         -- RID (uint64)
         local rid = read_le64(buf, offset)
-        vtree:add(f.rid, buf(offset, 8), rid)
+        vtree:add(f.rid, buf(offset, 8), UInt64(rid))
         vtree:append_text(" = " .. tostring(rid))
         offset = offset + 8
 
@@ -753,7 +798,7 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
                 return buf:len()
             end
             local obj_id = read_le64(buf, offset)
-            vtree:add(f.object_id, buf(offset, 8), obj_id)
+            vtree:add(f.object_id, buf(offset, 8), UInt64(obj_id))
             if obj_id == 0 then
                 vtree:append_text(" = null")
             else
@@ -795,7 +840,7 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
         if str and new_offset + 8 <= buf:len() then
             local obj_id = read_le64(buf, new_offset)
             vtree:add(f.string, buf(offset, new_offset - offset), str)
-            vtree:add(f.object_id, buf(new_offset, 8), obj_id)
+            vtree:add(f.object_id, buf(new_offset, 8), UInt64(obj_id))
             vtree:append_text(string.format(' = Signal("%s", %.0f)', str, obj_id))
             offset = new_offset + 8
         else
@@ -832,10 +877,13 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
         for i = 0, count - 1 do
             if offset >= buf:len() then break end
             local key_tree = vtree:add(proto, buf(offset, 0), "Key[" .. i .. "]")
-            offset = variant_module.decode(buf, offset, key_tree, proto, depth + 1)
+            -- Nested variants are always full marshalling format (marshalls.cpp
+            -- decode_variant recurses with full-format decoding), even when the
+            -- top-level variant came through the compressed decoder.
+            offset = variant_module.decode(buf, offset, key_tree, proto, depth + 1, true)
             if offset >= buf:len() then break end
             local val_tree = vtree:add(proto, buf(offset, 0), "Value[" .. i .. "]")
-            offset = variant_module.decode(buf, offset, val_tree, proto, depth + 1)
+            offset = variant_module.decode(buf, offset, val_tree, proto, depth + 1, true)
         end
 
     elseif vtype == 28 then
@@ -864,7 +912,8 @@ function variant_module.decode(buf, offset, parent_tree, proto, depth)
         for i = 0, count - 1 do
             if offset >= buf:len() then break end
             local elem_tree = vtree:add(proto, buf(offset, 0), "Elem[" .. i .. "]")
-            offset = variant_module.decode(buf, offset, elem_tree, proto, depth + 1)
+            -- Nested variants are always full marshalling format (see DICTIONARY).
+            offset = variant_module.decode(buf, offset, elem_tree, proto, depth + 1, true)
         end
 
     elseif vtype >= 29 and vtype <= 38 then

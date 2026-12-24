@@ -62,11 +62,18 @@ local sys_commands = {
 }
 
 -- Protocol fields - ENet
-local f_enet_peer_id = ProtoField.uint16("godot_enet.peer_id", "Peer ID", base.DEC)
+-- ENet header peerID: the slot index the RECEIVER assigned the sender (ENet's
+-- outgoingPeerID). Not user-visible in the engine — shown as "Peer Slot".
+-- The Godot multiplayer peer ID (MultiplayerAPI.get_unique_id()) is a
+-- different ID space, carried in CONNECT data / SYS commands — shown as
+-- "Peer ID".
+local f_enet_peer_slot = ProtoField.uint16("godot_enet.peer_slot", "Peer Slot", base.DEC)
+local f_enet_peer_id = ProtoField.uint32("godot_enet.peer_id", "Peer ID", base.DEC)
 local f_enet_sent_time = ProtoField.uint16("godot_enet.sent_time", "Sent Time", base.DEC)
 local f_enet_header_flags = ProtoField.uint16("godot_enet.header_flags", "Header Flags", base.HEX)
 local f_enet_session = ProtoField.uint16("godot_enet.session", "Session", base.DEC)
 local f_enet_compressed = ProtoField.bool("godot_enet.compressed", "Compressed")
+local f_enet_sent_time_flag = ProtoField.bool("godot_enet.sent_time_present", "Sent Time Present")
 local f_enet_command = ProtoField.uint8("godot_enet.command", "Command", base.DEC, enet_commands)
 local f_enet_command_raw = ProtoField.uint8("godot_enet.command_raw", "Command (raw)", base.HEX)
 local f_enet_channel = ProtoField.uint8("godot_enet.channel_id", "Channel ID", base.DEC)
@@ -229,7 +236,8 @@ variant.fields = {
 }
 
 godot_enet.fields = {
-    f_enet_peer_id, f_enet_sent_time, f_enet_header_flags, f_enet_session, f_enet_compressed,
+    f_enet_peer_slot, f_enet_peer_id, f_enet_sent_time, f_enet_header_flags, f_enet_session, f_enet_compressed,
+    f_enet_sent_time_flag,
     f_enet_command, f_enet_command_raw, f_enet_channel, f_enet_reliable_seq,
     f_enet_flag_ack, f_enet_flag_unseq,
     f_enet_ack_recv_seq, f_enet_ack_recv_time,
@@ -538,11 +546,13 @@ local function parse_despawn(buf, offset, tree)
 end
 
 -- Parse SYNC packet
-local function parse_sync(buf, offset, tree, cmd_byte)
+local function parse_sync(buf, offset, tree, cmd_byte, ctx)
     local is_delta = (cmd_byte % 32) >= 16  -- bit 4 (CMD_FLAG_0_SHIFT)
     local stree = tree:add(godot_enet, buf(offset, 0), is_delta and "SYNC (Delta)" or "SYNC (Full)")
     stree:add(f_sync_is_delta, buf(offset, 1), is_delta)
     offset = offset + 1
+
+    local prop_count = 0  -- synced properties (variants) across all entries
 
     if is_delta then
         local idx = 0
@@ -574,6 +584,7 @@ local function parse_sync(buf, offset, tree, cmd_byte)
                 data_offset = new_offset
                 var_idx = var_idx + 1
             end
+            prop_count = prop_count + var_idx
             offset = offset + size
             idx = idx + 1
         end
@@ -608,9 +619,17 @@ local function parse_sync(buf, offset, tree, cmd_byte)
                 data_offset = new_offset
                 var_idx = var_idx + 1
             end
+            prop_count = prop_count + var_idx
             offset = offset + size
             idx = idx + 1
         end
+    end
+
+    -- Report the number of synced properties in the info column. For full
+    -- sync each variant is one property; for delta sync the data holds one
+    -- variant per changed property (bit set in the indexes mask).
+    if ctx and ctx.extras and prop_count > 0 then
+        table.insert(ctx.extras, string.format("Props:%d", prop_count))
     end
 
     return buf:len()
@@ -620,7 +639,7 @@ end
 local parse_scene_packet
 
 -- Parse SYS command packet
-local function parse_sys(buf, offset, tree)
+local function parse_sys(buf, offset, tree, ctx)
     local ytree = tree:add(godot_enet, buf(offset, 0), "SYS")
     offset = offset + 1
 
@@ -653,7 +672,7 @@ local function parse_sys(buf, offset, tree)
             if offset < buf:len() then
                 local relay_tree = ytree:add(godot_enet, buf(offset, buf:len() - offset), "Relayed Packet")
                 local relayed_tvb = buf:range(offset, buf:len() - offset):tvb()
-                parse_scene_packet(relayed_tvb, 0, relay_tree)
+                parse_scene_packet(relayed_tvb, 0, relay_tree, ctx)
             end
         end
         return buf:len()
@@ -663,7 +682,7 @@ local function parse_sys(buf, offset, tree)
 end
 
 -- Main SceneMultiplayer packet parser
-parse_scene_packet = function(buf, offset, tree)
+parse_scene_packet = function(buf, offset, tree, ctx)
     if offset >= buf:len() then return offset end
 
     local cmd_byte = buf(offset, 1):uint()
@@ -694,16 +713,76 @@ parse_scene_packet = function(buf, offset, tree)
     elseif cmd == 5 then
         parse_despawn(buf, offset, scene_tree)
     elseif cmd == 6 then
-        parse_sync(buf, offset, scene_tree, cmd_byte)
+        parse_sync(buf, offset, scene_tree, cmd_byte, ctx)
     elseif cmd == 7 then
-        parse_sys(buf, offset, scene_tree)
+        parse_sys(buf, offset, scene_tree, ctx)
     end
 
     return buf:len()
 end
 
+-- Peer ID cache: maps (flow, ENet header peer slot) -> Godot multiplayer
+-- peer ID (MultiplayerAPI.get_unique_id()), built passively from the connect
+-- handshake (verified against the Godot 4.8 source). Two different ID spaces
+-- are involved:
+--   - ENet header peerID / CONNECT outgoingPeerID: the slot index the
+--     RECEIVER assigned the sender (ENet's outgoingPeerID). Not user-visible
+--     in the engine; the dissector shows it as "Peer Slot".
+--   - Godot peer ID: the unique ID Godot assigns each multiplayer peer
+--     (the server is hardcoded to 1 by create_server). Shown as "Peer ID".
+--   CONNECT (travels on the client->server flow): the body `data` field is
+--     the client's peer ID (enet_multiplayer_peer.cpp passes it via
+--     connect_to_host(..., unique_id) -> enet_host_connect(..., data)), and
+--     body outgoingPeerID is the slot the client assigned the server.
+--     Handshake packets carry header peer slot 0xFFF (unconnected).
+--   VERIFY_CONNECT (travels on the reverse, server->client flow): body
+--     outgoingPeerID is the slot the server assigned the client. Correlating
+--     the two flows labels later packets with the Godot peer ID instead of
+--     the ENet slot index. Server->client packets are labelled with the
+--     server peer ID (1) — the Godot client-server convention
+--     (create_server sets unique_id = 1; mesh mode with custom IDs is not
+--     resolved on the accepting side).
+-- Captures that miss the handshake simply have no peer ID label.
+local peer_id_cache = {}    -- flow_key -> { [enet_header_peer_slot] = godot_peer_id }
+local pending_connect = {}  -- flow_key -> { peer_id = ..., client_slot = ... }
+-- flow_key -> peer ID of the packet DESTINATION on that flow (star topology:
+-- CONNECT travels client->server, so its flow's dst is the server (peer ID
+-- 1); VERIFY_CONNECT travels server->client, so its flow's dst is the client
+-- that sent the CONNECT).
+local flow_dst_peer = {}
+
+local function flow_key_from(pinfo)
+    if not pinfo or pinfo.src == nil or pinfo.dst == nil then return nil end
+    -- Note: the Wireshark Lua Pinfo fields are src_port/dst_port (not
+    -- dest_port); accessing a non-existent field raises a Lua error.
+    return tostring(pinfo.src) .. ":" .. tostring(pinfo.src_port or 0) ..
+           ">" .. tostring(pinfo.dst) .. ":" .. tostring(pinfo.dst_port or 0)
+end
+
+local function reverse_flow_key(flow_key)
+    local a, b = flow_key:match("^(.-)>(.+)$")
+    if not a then return nil end
+    return b .. ">" .. a
+end
+
+local function cached_peer_id(flow_key, peer_slot)
+    if flow_key and peer_id_cache[flow_key] then
+        return peer_id_cache[flow_key][peer_slot]
+    end
+    return nil
+end
+
+-- "Peer:<src>→<dst>" label for the info column; nil when neither side is
+-- known. "?" marks a side whose peer ID is unknown (handshake not captured).
+local function peer_label(src_peer, dst_peer)
+    if not src_peer and not dst_peer then return nil end
+    return string.format("Peer:%s→%s",
+        src_peer and tostring(src_peer) or "?",
+        dst_peer and tostring(dst_peer) or "?")
+end
+
 -- Parse ENet command within a packet
-local function parse_enet_command(buf, offset, tree, peer_id)
+local function parse_enet_command(buf, offset, tree, ctx)
     if offset + 4 > buf:len() then return buf:len() end
 
     local cmd_raw = buf(offset, 1):uint()
@@ -769,6 +848,20 @@ local function parse_enet_command(buf, offset, tree, peer_id)
             cmd_tree:add(f_enet_connect_id, buf(offset + 36, 4), connect_id)
             cmd_tree:add(f_enet_connect_data, buf(offset + 40, 4), data)
             cmd_tree:append_text(string.format(" | MTU:%d Chans:%d", mtu, channels))
+
+            -- Cache the Godot multiplayer peer ID carried in the connect
+            -- data field. This packet travels on the client->server flow;
+            -- out_peer is the slot the client assigned the server (used when
+            -- the VERIFY_CONNECT arrives on the reverse flow).
+            if ctx and ctx.flow then
+                pending_connect[ctx.flow] = { peer_id = data, client_slot = out_peer }
+                peer_id_cache[ctx.flow] = peer_id_cache[ctx.flow] or {}
+                -- Handshake packets carry the unconnected peer slot 0xFFF.
+                peer_id_cache[ctx.flow][0xFFF] = data
+                -- CONNECT travels client->server: this flow's destination is
+                -- the server (peer ID 1, hardcoded by Godot).
+                flow_dst_peer[ctx.flow] = 1
+            end
             offset = offset + 44
         end
 
@@ -801,6 +894,28 @@ local function parse_enet_command(buf, offset, tree, peer_id)
             cmd_tree:add(f_enet_connect_throttle_decel, buf(offset + 32, 4), throttle_decel)
             cmd_tree:add(f_enet_connect_id, buf(offset + 36, 4), connect_id)
             cmd_tree:append_text(string.format(" | MTU:%d Chans:%d", mtu, channels))
+
+            -- Correlate with the CONNECT on the reverse (client->server) flow:
+            -- out_peer here is the slot the server assigned the client, which
+            -- becomes the header peer slot of later client->server packets.
+            if ctx and ctx.flow then
+                local client_flow = reverse_flow_key(ctx.flow)
+                local pend = client_flow and pending_connect[client_flow]
+                if pend then
+                    peer_id_cache[client_flow] = peer_id_cache[client_flow] or {}
+                    peer_id_cache[client_flow][out_peer] = pend.peer_id
+                    -- Reverse flow (server->client): the header peer slot is
+                    -- the slot the client assigned the server; label it with
+                    -- the server peer ID. Godot hardcodes the server peer ID
+                    -- as 1 (create_server sets unique_id = 1).
+                    peer_id_cache[ctx.flow] = peer_id_cache[ctx.flow] or {}
+                    peer_id_cache[ctx.flow][pend.client_slot] = 1
+                    -- VERIFY_CONNECT travels server->client: this flow's
+                    -- destination is the client that sent the CONNECT.
+                    flow_dst_peer[ctx.flow] = pend.peer_id
+                    pending_connect[client_flow] = nil
+                end
+            end
             offset = offset + 40
         end
 
@@ -832,7 +947,7 @@ local function parse_enet_command(buf, offset, tree, peer_id)
                 -- parsing cannot read into subsequent ENet commands.
                 local payload_tree = cmd_tree:add(godot_enet, payload, "SceneMultiplayer Payload")
                 local payload_tvb = buf:range(offset, data_len):tvb()
-                parse_scene_packet(payload_tvb, 0, payload_tree)
+                parse_scene_packet(payload_tvb, 0, payload_tree, ctx)
                 offset = offset + data_len
             end
         end
@@ -853,7 +968,7 @@ local function parse_enet_command(buf, offset, tree, peer_id)
 
                 local payload_tree = cmd_tree:add(godot_enet, payload, "SceneMultiplayer Payload")
                 local payload_tvb = buf:range(offset, data_len):tvb()
-                parse_scene_packet(payload_tvb, 0, payload_tree)
+                parse_scene_packet(payload_tvb, 0, payload_tree, ctx)
                 offset = offset + data_len
             end
         end
@@ -903,7 +1018,7 @@ local function parse_enet_command(buf, offset, tree, peer_id)
 
                 local payload_tree = cmd_tree:add(godot_enet, payload, "SceneMultiplayer Payload")
                 local payload_tvb = buf:range(offset, data_len):tvb()
-                parse_scene_packet(payload_tvb, 0, payload_tree)
+                parse_scene_packet(payload_tvb, 0, payload_tree, ctx)
                 offset = offset + data_len
             end
         end
@@ -937,45 +1052,103 @@ local function parse_enet_command(buf, offset, tree, peer_id)
 end
 
 -- Main dissector function
+-- Packet header format (Godot 4.x ENet fork — thirdparty/enet/protocol.c,
+-- enet_protocol_receive_incoming_commands / enet_protocol_send_outgoing_commands):
+--   be16 @0: peerID (bits 0-11) | session (bits 12-13) |
+--           COMPRESSED flag (bit 14) | SENT_TIME flag (bit 15)
+--   be16 @2: sentTime — present ONLY when the SENT_TIME flag is set, so the
+--           header is 2 bytes without it and 4 bytes with it. The flag is
+--           set whenever the packet carries a command with the ACKNOWLEDGE
+--           command flag (CONNECT, VERIFY_CONNECT, SEND_RELIABLE, PING, ...).
+--   ENet commands follow the header.
 local function dissect_godot_enet(buf, pinfo, tree)
-    if buf:len() < 4 then return 0 end
+    if buf:len() < 2 then return 0 end
 
     pinfo.cols.protocol = "GodotENet"
 
     local root_tree = tree:add(godot_enet, buf(), "Godot 4 ENet + SceneMultiplayer")
 
-    local peer_id = read_be16(buf, 0)
-    local sent_time_raw = read_be16(buf, 2)
+    local header_word = read_be16(buf, 0)
+    local peer_slot = header_word % 4096
+    local session = math.floor((header_word % 16384) / 4096)
+    local is_compressed = (header_word % 32768) >= 16384
+    local has_sent_time = header_word >= 32768
+    local header_size = has_sent_time and 4 or 2
 
-    local sent_time = sent_time_raw % 4096
-    local session = math.floor((sent_time_raw % 16384) / 4096)
-    local is_compressed = (sent_time_raw % 32768) >= 16384
+    -- Flow key for the peer ID cache (nil when addresses are unavailable,
+    -- e.g. in the mock tests without flow info).
+    local flow_key = flow_key_from(pinfo)
+    local ctx = { flow = flow_key, extras = {} }
 
-    root_tree:add(f_enet_peer_id, buf(0, 2), peer_id)
-    root_tree:add(f_enet_sent_time, buf(2, 2), sent_time)
-    root_tree:add(f_enet_header_flags, buf(2, 2), sent_time_raw)
-    root_tree:add(f_enet_session, buf(2, 2), session)
-    root_tree:add(f_enet_compressed, buf(2, 2), is_compressed)
+    root_tree:add(f_enet_peer_slot, buf(0, 2), peer_slot)
 
-    local info_str = string.format("Peer:%d", peer_id)
+    local peer_id = cached_peer_id(flow_key, peer_slot)
+    local dst_peer = flow_key and flow_dst_peer[flow_key] or nil
+    local peer_id_in_tree = false
+    if peer_id then
+        root_tree:add(f_enet_peer_id, buf(0, 2), peer_id)
+        peer_id_in_tree = true
+    end
+
+    root_tree:add(f_enet_header_flags, buf(0, 2), header_word)
+    root_tree:add(f_enet_session, buf(0, 2), session)
+    root_tree:add(f_enet_compressed, buf(0, 2), is_compressed)
+    root_tree:add(f_enet_sent_time_flag, buf(0, 2), has_sent_time)
+
+    -- Info column shows src→dst Godot peer IDs when the cache knows them.
+    -- The ENet slot index is not user-visible in the engine, so it is only
+    -- shown in the tree, not in the info column.
+    local info_str = peer_label(peer_id, dst_peer) or "Godot ENet"
+
+    if has_sent_time then
+        if buf:len() < 4 then
+            root_tree:append_text(" [MALFORMED - missing sentTime]")
+            pinfo.cols.info = info_str .. " [malformed]"
+            return buf:len()
+        end
+        local sent_time = read_be16(buf, 2)
+        root_tree:add(f_enet_sent_time, buf(2, 2), sent_time)
+    end
 
     if is_compressed then
+        -- Compression applies to everything after the header; the payload
+        -- cannot be dissected without the compressor.
         root_tree:append_text(" [COMPRESSED - cannot dissect]")
         pinfo.cols.info = info_str .. " [compressed]"
         return buf:len()
     end
 
-    local offset = 4
+    local offset = header_size
     local cmd_count = 0
     while offset + 4 <= buf:len() do
         local prev_offset = offset
-        offset = parse_enet_command(buf, offset, root_tree, peer_id)
+        offset = parse_enet_command(buf, offset, root_tree, ctx)
         cmd_count = cmd_count + 1
         if offset <= prev_offset then break end
     end
 
-    root_tree:append_text(string.format(" | Peer:%d Commands:%d", peer_id, cmd_count))
-    pinfo.cols.info = string.format("Peer:%d Cmds:%d", peer_id, cmd_count)
+    -- Parsing this packet may have populated the peer ID cache (e.g. it was
+    -- a CONNECT); re-lookup so the tree and info column reflect it.
+    peer_id = cached_peer_id(flow_key, peer_slot)
+    dst_peer = flow_key and flow_dst_peer[flow_key] or nil
+    if peer_id and not peer_id_in_tree then
+        root_tree:add(f_enet_peer_id, buf(0, 2), peer_id)
+    end
+
+    root_tree:append_text(string.format(" | %s Commands:%d",
+        peer_label(peer_id, dst_peer) or ("Slot:" .. peer_slot), cmd_count))
+    -- NOTE: pinfo.cols.info cannot be read back for concatenation (reading it
+    -- returns a Column userdata) — build the string locally, then assign once.
+    local info_parts = {}
+    local plabel = peer_label(peer_id, dst_peer)
+    if plabel then
+        info_parts[#info_parts + 1] = plabel
+    end
+    info_parts[#info_parts + 1] = string.format("Cmds:%d", cmd_count)
+    for _, extra in ipairs(ctx.extras) do
+        info_parts[#info_parts + 1] = extra
+    end
+    pinfo.cols.info = table.concat(info_parts, " ")
 
     return buf:len()
 end
@@ -999,21 +1172,55 @@ end
 -- Register ports from preferences (empty by default — heuristic covers detection)
 register_configured_ports()
 
--- Heuristic dissector for auto-detection on any port
+-- Heuristic dissector for auto-detection on any port.
+-- Validates the header word and the FIRST ENet command (including its
+-- body/payload length) so random UDP traffic is not misdetected.
+-- Compressed packets are rejected here (their payload cannot be validated);
+-- configure the port in Preferences to have them flagged as compressed.
 local function heuristic_checker(buf, pinfo, tree)
-    if buf:len() < 8 then return false end
+    if buf:len() < 6 then return false end  -- 2-byte header + 4-byte command header
 
-    local peer_id = read_be16(buf, 0)
-    if peer_id > 0x0FFF then return false end
+    local header_word = read_be16(buf, 0)
+    if (header_word % 32768) >= 16384 then return false end  -- COMPRESSED flag
 
-    local cmd_byte = buf(4, 1):uint()
+    local has_sent_time = header_word >= 32768
+    local header_size = has_sent_time and 4 or 2
+    if buf:len() < header_size + 4 then return false end
+
+    local cmd_byte = buf(header_size, 1):uint()
     local cmd = cmd_byte % 16
-    if cmd <= 12 then
-        dissect_godot_enet(buf, pinfo, tree)
-        return true
-    end
+    if cmd < 1 or cmd > 12 then return false end
 
-    return false
+    -- Verify the first command (with body/payload) fits the buffer
+    local cmd_len
+    if cmd == 6 then
+        -- SEND_RELIABLE: cmd hdr(4) + dataLength(2) + data
+        if buf:len() < header_size + 6 then return false end
+        cmd_len = 6 + read_be16(buf, header_size + 4)
+    elseif cmd == 7 or cmd == 9 then
+        -- SEND_UNRELIABLE / SEND_UNSEQUENCED: cmd hdr(4) + seq/group(2)
+        -- + dataLength(2) + data
+        if buf:len() < header_size + 8 then return false end
+        cmd_len = 8 + read_be16(buf, header_size + 6)
+    elseif cmd == 8 or cmd == 12 then
+        -- SEND_FRAGMENT / SEND_UNRELIABLE_FRAGMENT: cmd hdr(4) + 20-byte
+        -- body (dataLength at +6) + fragment data
+        if buf:len() < header_size + 24 then return false end
+        cmd_len = 24 + read_be16(buf, header_size + 6)
+    else
+        -- Fixed-size commands: body size after the 4-byte command header
+        local body_sizes = { [1] = 4, [2] = 44, [3] = 40, [4] = 4, [5] = 0,
+                             [10] = 8, [11] = 12 }
+        cmd_len = 4 + (body_sizes[cmd] or 0)
+    end
+    if header_size + cmd_len > buf:len() then return false end
+
+    dissect_godot_enet(buf, pinfo, tree)
+    return true
 end
+
+-- Assign the dissector function so the protocol also works via
+-- Decode As... and the configured-ports preference (not just the heuristic).
+godot_enet.dissector = dissect_godot_enet
 
 godot_enet:register_heuristic("udp", heuristic_checker)
